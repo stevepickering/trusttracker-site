@@ -1,0 +1,116 @@
+name: Publish generated TrustTracker website
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: trusttracker-site-publish
+  cancel-in-progress: false
+jobs:
+  generate:
+    if: github.repository == 'stevepickering/trusttracker-site'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out public output repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: true
+          path: output
+      - name: Read authoritative private source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: stevepickering/trusttracker
+          ref: ${{ vars.TRUSTTRACKER_SOURCE_REF || 'github-pages-candidate' }}
+          token: ${{ secrets.TRUSTTRACKER_SOURCE_READ_TOKEN }}
+          persist-credentials: false
+          path: source
+      - name: Check whether the source changed
+        id: revision
+        shell: bash
+        run: |
+          revision=$(git -C source rev-parse HEAD)
+          echo "sha=$revision" >> "$GITHUB_OUTPUT"
+          previous=$(cat output/.source-commit 2>/dev/null || true)
+          if [ "$revision" != "$previous" ]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Render approved public files
+        if: steps.revision.outputs.changed == 'true'
+        env:
+          SOURCE_COMMIT: ${{ steps.revision.outputs.sha }}
+        run: |
+          python3 source/tools/pages/build.py --output generated --base-path '' --production --source-commit "$SOURCE_COMMIT"
+          python3 source/tools/pages/check.py generated --base-path '' --production
+          python3 source/tools/pages/test_metadata.py generated --production
+      - name: Copy generated output only
+        if: steps.revision.outputs.changed == 'true'
+        env:
+          SOURCE_COMMIT: ${{ steps.revision.outputs.sha }}
+        shell: python
+        run: |
+          import os, pathlib, shutil
+          generated = pathlib.Path('generated')
+          allowed = {'.html','.xml','.json','.csv','.svg','.css','.js','.png','.jpg','.jpeg','.gif','.webp','.ico','.pdf','.ics','.woff','.woff2','.ttf','.webmanifest','.txt'}
+          for path in generated.rglob('*'):
+              relative = path.relative_to(generated)
+              if path.is_symlink():
+                  raise RuntimeError('Symlink in generated output')
+              if not path.is_file():
+                  continue
+              if path.name != '.nojekyll' and (path.suffix.lower() not in allowed or any(p.startswith('.') for p in relative.parts)):
+                  raise RuntimeError('Unexpected generated file: ' + str(relative))
+              if path.suffix.lower() in {'.html','.js','.json','.css','.txt','.xml','.csv','.svg'} and b'<?php' in path.read_bytes():
+                  raise RuntimeError('PHP source in generated output')
+          if not (generated/'catalogue.json').is_file():
+              raise RuntimeError('catalogue.json must be preserved')
+          destination = pathlib.Path('output/site')
+          if destination.exists():
+              shutil.rmtree(destination)
+          shutil.copytree(generated, destination)
+          pathlib.Path('output/.source-commit').write_text(os.environ['SOURCE_COMMIT']+'\n')
+      - name: Commit generated website
+        if: steps.revision.outputs.changed == 'true'
+        working-directory: output
+        env:
+          SOURCE_COMMIT: ${{ steps.revision.outputs.sha }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- site .source-commit
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish generated source ${SOURCE_COMMIT}"
+            git push origin HEAD:main
+          fi
+      - name: Remove private source from runner
+        if: always()
+        run: rm -rf source
+  deploy:
+    needs: generate
+    if: vars.TRUSTTRACKER_PAGES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+          retention-days: 1
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
